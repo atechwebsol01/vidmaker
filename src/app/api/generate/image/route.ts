@@ -1,6 +1,7 @@
 import { createClient } from "@/lib/supabase/server";
-import { falConfigured, falRun, FalError, MODELS } from "@/lib/fal";
-import { geminiConfigured, geminiImage, GeminiError } from "@/lib/gemini";
+import { falConfigured, falRun, MODELS } from "@/lib/fal";
+import { geminiConfigured, geminiImage } from "@/lib/gemini";
+import { pollinationsImage } from "@/lib/free-image";
 import { uploadMedia } from "@/lib/storage";
 
 export const maxDuration = 120;
@@ -9,6 +10,8 @@ interface FluxOutput {
   images: { url: string; width: number; height: number }[];
 }
 
+// Provider ladder: fal (premium) → Gemini (if the account has image quota)
+// → pollinations (keyless, always available). Storyboarding never dead-ends.
 export async function POST(req: Request) {
   const supabase = await createClient();
   const {
@@ -16,25 +19,16 @@ export async function POST(req: Request) {
   } = await supabase.auth.getUser();
   if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
 
-  if (!falConfigured() && !geminiConfigured()) {
-    return Response.json(
-      {
-        error: "provider_not_configured",
-        detail:
-          "No image provider configured. Add a free GEMINI_API_KEY (aistudio.google.com — no card needed) or a FAL_KEY, then redeploy.",
-      },
-      { status: 501 }
-    );
-  }
-
   const body = await req.json();
   const prompt: string = (body.prompt || "").slice(0, 2500);
   if (!prompt.trim()) {
     return Response.json({ error: "prompt required" }, { status: 400 });
   }
 
-  try {
-    if (falConfigured()) {
+  const errors: string[] = [];
+
+  if (falConfigured()) {
+    try {
       const fast: boolean = Boolean(body.fast);
       const out = await falRun<FluxOutput>(fast ? MODELS.imageFast : MODELS.image, {
         prompt,
@@ -42,25 +36,37 @@ export async function POST(req: Request) {
         num_images: 1,
         enable_safety_checker: true,
       });
-      const image = out.images?.[0];
-      if (!image?.url) {
-        return Response.json({ error: "no image returned" }, { status: 502 });
-      }
-      return Response.json({ url: image.url });
+      if (out.images?.[0]?.url) return Response.json({ url: out.images[0].url });
+      errors.push("fal returned no image");
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : "fal failed");
     }
+  }
 
-    // Gemini free tier path — bytes come back inline; persist to Supabase Storage.
-    const { bytes, mimeType } = await geminiImage(
-      `Cinematic 16:9 film frame. ${prompt}`
+  if (geminiConfigured()) {
+    try {
+      const { bytes, mimeType } = await geminiImage(
+        `Cinematic 16:9 film frame. ${prompt}`
+      );
+      const url = await uploadMedia(bytes, mimeType, `frames/${user.id}`);
+      return Response.json({ url });
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message.slice(0, 200) : "gemini failed");
+    }
+  }
+
+  try {
+    const { bytes, mimeType } = await pollinationsImage(
+      `Cinematic 16:9 film frame, professional cinematography. ${prompt}`
     );
     const url = await uploadMedia(bytes, mimeType, `frames/${user.id}`);
     return Response.json({ url });
   } catch (e) {
-    const status =
-      e instanceof FalError || e instanceof GeminiError ? e.status : 500;
-    return Response.json(
-      { error: e instanceof Error ? e.message : "generation failed" },
-      { status: status >= 400 && status < 600 ? status : 500 }
-    );
+    errors.push(e instanceof Error ? e.message : "free image service failed");
   }
+
+  return Response.json(
+    { error: `All image providers failed: ${errors.join(" | ").slice(0, 500)}` },
+    { status: 502 }
+  );
 }

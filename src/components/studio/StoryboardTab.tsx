@@ -11,7 +11,7 @@ import {
   pollVideo,
 } from "@/lib/studio-api";
 
-type Busy = "frame" | "animate" | "direct" | "voice" | null;
+type Busy = "frame" | "animate" | "direct" | "voice" | "upload" | null;
 
 export default function StoryboardTab({
   shots,
@@ -132,6 +132,46 @@ export default function StoryboardTab({
     try {
       const url = await generateVoice(text);
       await persist(shot.id, { audio_url: url });
+      note(shot.id, "");
+    } catch (e) {
+      fail(shot.id, e);
+    } finally {
+      setBusy((b) => ({ ...b, [shot.id]: null }));
+    }
+  }
+
+  async function uploadClip(shot: Shot, file: File) {
+    if (busy[shot.id]) return;
+    if (file.size > 50 * 1024 * 1024) {
+      note(shot.id, "File too large — keep uploads under 50MB.");
+      return;
+    }
+    const isVideo = file.type.startsWith("video/");
+    const isImage = file.type.startsWith("image/");
+    if (!isVideo && !isImage) {
+      note(shot.id, "Upload a video (mp4/webm) or an image.");
+      return;
+    }
+    setBusy((b) => ({ ...b, [shot.id]: "upload" }));
+    note(shot.id, "Uploading your footage…");
+    try {
+      const supabase = createClient();
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user) throw new Error("Not signed in");
+      const ext = file.name.split(".").pop()?.toLowerCase() || "bin";
+      const path = `uploads/${user.id}/${shot.id}-${Date.now()}.${ext}`;
+      const { error } = await supabase.storage
+        .from("media")
+        .upload(path, file, { contentType: file.type });
+      if (error) throw new Error(error.message);
+      const { data } = supabase.storage.from("media").getPublicUrl(path);
+      if (isVideo) {
+        await persist(shot.id, { video_url: data.publicUrl, status: "animated" });
+      } else {
+        await persist(shot.id, { image_url: data.publicUrl, status: "framed" });
+      }
       note(shot.id, "");
     } catch (e) {
       fail(shot.id, e);
@@ -339,6 +379,24 @@ export default function StoryboardTab({
                       >
                         {b === "voice" ? "Recording…" : shot.audio_url ? "Re-Voice" : "Voice"}
                       </button>
+                      <label
+                        className={`btn-ghost rounded-sm py-2 text-[0.62rem] uppercase tracking-[0.15em] col-span-2 text-center cursor-pointer ${
+                          isWorking ? "opacity-40 pointer-events-none" : ""
+                        }`}
+                        title="Bring your own footage — e.g. a Veo clip rendered in Google Flow"
+                      >
+                        {b === "upload" ? "Uploading…" : "⬆ Upload Your Own Clip / Frame"}
+                        <input
+                          type="file"
+                          accept="video/mp4,video/webm,image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (f) uploadClip(shot, f);
+                          }}
+                        />
+                      </label>
                     </div>
                   </div>
                 </div>

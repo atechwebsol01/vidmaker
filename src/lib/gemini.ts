@@ -4,8 +4,11 @@
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 
 export const GEMINI_MODELS = {
-  text: process.env.GEMINI_TEXT_MODEL || "gemini-2.5-flash",
-  image: process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image",
+  // Rolling alias — survives Google's model retirements.
+  text: process.env.GEMINI_TEXT_MODEL || "gemini-flash-latest",
+  // Fallback when the primary text model is overloaded (503s are common on free tier).
+  textFallback: process.env.GEMINI_TEXT_FALLBACK_MODEL || "gemini-flash-lite-latest",
+  image: process.env.GEMINI_IMAGE_MODEL || "gemini-3.1-flash-image",
   tts: process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts",
 };
 
@@ -67,12 +70,40 @@ function firstInline(r: GeminiResponse): { mimeType: string; data: string } | nu
   return null;
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Free-tier resilient text call: retry the primary model on 503/429,
+ * then drop to the lighter fallback model.
+ */
+async function generateTextResilient(body: object): Promise<GeminiResponse> {
+  const attempts: { model: string; delayMs: number }[] = [
+    { model: GEMINI_MODELS.text, delayMs: 0 },
+    { model: GEMINI_MODELS.text, delayMs: 5000 },
+    { model: GEMINI_MODELS.textFallback, delayMs: 2000 },
+    { model: GEMINI_MODELS.textFallback, delayMs: 15000 },
+  ];
+  let lastError: unknown = null;
+  for (const attempt of attempts) {
+    if (attempt.delayMs) await sleep(attempt.delayMs);
+    try {
+      return await generateContent(attempt.model, body);
+    } catch (e) {
+      lastError = e;
+      const retryable =
+        e instanceof GeminiError && (e.status === 503 || e.status === 429);
+      if (!retryable) throw e;
+    }
+  }
+  throw lastError;
+}
+
 /** Generate a JSON document (screenplay). Returns the parsed object. */
 export async function geminiJson(
   system: string,
   prompt: string
 ): Promise<unknown> {
-  const r = await generateContent(GEMINI_MODELS.text, {
+  const r = await generateTextResilient({
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     generationConfig: {
