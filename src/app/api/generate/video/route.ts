@@ -1,5 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
-import { falConfigured, falSubmit, FalError, MODELS, notConfiguredResponse } from "@/lib/fal";
+import { falConfigured, falSubmit, FalError, MODELS } from "@/lib/fal";
 
 export const maxDuration = 60;
 
@@ -9,7 +9,16 @@ export async function POST(req: Request) {
     data: { user },
   } = await supabase.auth.getUser();
   if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
-  if (!falConfigured()) return notConfiguredResponse("fal");
+  if (!falConfigured()) {
+    return Response.json(
+      {
+        error: "provider_not_configured",
+        detail:
+          "Video generation needs a FAL_KEY (pay-per-clip — no free video API exists anywhere yet). Your film still works free: frames + voice play as a full movie in the Screening Room.",
+      },
+      { status: 501 }
+    );
+  }
 
   const body = await req.json();
   const mode: "t2v" | "i2v" = body.mode === "i2v" ? "i2v" : "t2v";

@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-const PROTECTED_PREFIXES = ["/dashboard", "/studio"];
+const PROTECTED_PREFIXES = ["/dashboard", "/studio", "/admin"];
 
 export async function middleware(request: NextRequest) {
   let response = NextResponse.next({ request });
@@ -53,5 +53,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/dashboard/:path*", "/studio/:path*", "/login"],
+  matcher: ["/dashboard/:path*", "/studio/:path*", "/admin/:path*", "/login"],
 };

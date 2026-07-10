@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@/lib/supabase/server";
-import { notConfiguredResponse } from "@/lib/fal";
+import { geminiConfigured, geminiJson } from "@/lib/gemini";
+import type { Screenplay } from "@/lib/types";
 
 export const maxDuration = 300;
 
@@ -100,14 +101,21 @@ export async function POST(req: Request) {
     data: { user },
   } = await supabase.auth.getUser();
   if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
-  if (!process.env.ANTHROPIC_API_KEY) return notConfiguredResponse("anthropic");
+  if (!process.env.ANTHROPIC_API_KEY && !geminiConfigured()) {
+    return Response.json(
+      {
+        error: "provider_not_configured",
+        detail:
+          "No screenplay engine configured. Add a free GEMINI_API_KEY (aistudio.google.com — no card needed) or an ANTHROPIC_API_KEY, then redeploy.",
+      },
+      { status: 501 }
+    );
+  }
 
   const { idea, genre, tone, minutes } = await req.json();
   if (!idea || !String(idea).trim()) {
     return Response.json({ error: "idea required" }, { status: 400 });
   }
-
-  const client = new Anthropic();
 
   const prompt = `Develop this idea into a complete short film.
 
@@ -118,41 +126,91 @@ TARGET RUNTIME: about ${Math.min(Math.max(Number(minutes) || 1, 1), 3)} minute(s
 
   const encoder = new TextEncoder();
 
+  type Send = (obj: object) => void;
+
+  /** Normalize provider output into the Screenplay shape the studio expects. */
+  function normalize(raw: unknown): Screenplay {
+    const s = raw as Screenplay;
+    if (!s?.title || !Array.isArray(s?.scenes) || s.scenes.length === 0) {
+      throw new Error("screenplay missing scenes");
+    }
+    s.scenes.forEach((scene, i) => {
+      scene.number = Number(scene.number) || i + 1;
+      scene.shots = (scene.shots ?? []).map((shot) => ({
+        ...shot,
+        duration_seconds: Number(shot.duration_seconds) === 10 ? 10 : 5,
+        dialogue: shot.dialogue?.trim() ? shot.dialogue : null,
+        narration: shot.narration?.trim() ? shot.narration : null,
+      }));
+    });
+    return s;
+  }
+
+  async function runClaude(send: Send) {
+    const client = new Anthropic();
+    const msgStream = client.messages.stream({
+      model: "claude-opus-4-8",
+      max_tokens: 32000,
+      thinking: { type: "adaptive" },
+      system: SYSTEM,
+      output_config: {
+        format: {
+          type: "json_schema",
+          schema: SCREENPLAY_SCHEMA as unknown as Record<string, unknown>,
+        },
+      },
+      messages: [{ role: "user", content: prompt }],
+    });
+
+    msgStream.on("text", (delta) => send({ delta }));
+
+    const final = await msgStream.finalMessage();
+    if (final.stop_reason === "refusal") {
+      send({ error: "The screenplay engine declined this request. Try rephrasing the idea." });
+      return;
+    }
+    const text = final.content
+      .filter((b): b is Anthropic.TextBlock => b.type === "text")
+      .map((b) => b.text)
+      .join("");
+    try {
+      send({ done: true, screenplay: normalize(JSON.parse(text)) });
+    } catch {
+      send({ error: "Failed to parse the screenplay. Please try again." });
+    }
+  }
+
+  async function runGemini(send: Send) {
+    // Non-streaming provider: heartbeat so the connection (and the UI) stays alive.
+    const heartbeat = setInterval(() => send({ delta: "" }), 4000);
+    try {
+      const schemaHint = JSON.stringify(SCREENPLAY_SCHEMA);
+      const raw = await geminiJson(
+        `${SYSTEM}\n\nRespond ONLY with a JSON object matching this JSON Schema exactly (use null for absent dialogue/narration):\n${schemaHint}`,
+        prompt
+      );
+      send({ done: true, screenplay: normalize(raw) });
+    } catch (e) {
+      send({
+        error:
+          e instanceof Error
+            ? `Screenplay generation failed: ${e.message.slice(0, 300)}`
+            : "screenplay generation failed",
+      });
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (obj: object) =>
+      const send: Send = (obj) =>
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
       try {
-        const msgStream = client.messages.stream({
-          model: "claude-opus-4-8",
-          max_tokens: 32000,
-          thinking: { type: "adaptive" },
-          system: SYSTEM,
-          output_config: {
-            format: {
-              type: "json_schema",
-              schema: SCREENPLAY_SCHEMA as unknown as Record<string, unknown>,
-            },
-          },
-          messages: [{ role: "user", content: prompt }],
-        });
-
-        msgStream.on("text", (delta) => send({ delta }));
-
-        const final = await msgStream.finalMessage();
-        if (final.stop_reason === "refusal") {
-          send({ error: "The screenplay engine declined this request. Try rephrasing the idea." });
+        if (process.env.ANTHROPIC_API_KEY) {
+          await runClaude(send);
         } else {
-          const text = final.content
-            .filter((b): b is Anthropic.TextBlock => b.type === "text")
-            .map((b) => b.text)
-            .join("");
-          try {
-            const screenplay = JSON.parse(text);
-            send({ done: true, screenplay });
-          } catch {
-            send({ error: "Failed to parse the screenplay. Please try again." });
-          }
+          await runGemini(send);
         }
       } catch (e) {
         send({ error: e instanceof Error ? e.message : "screenplay generation failed" });
